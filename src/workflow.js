@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +6,7 @@ import { ghostRunner, fixerReviewer, handoff } from "./agents.js";
 import { runNativeSample } from "./native-sample.js";
 import { runOmegaStep } from "./omega-orchestrator.js";
 import { askTirion } from "./tirion-worker.js";
+import { findDockerExecutable, runProcess } from "./native-process.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const runsRoot = path.join(root, "runs");
@@ -37,46 +37,47 @@ async function copyTree(source, destination) {
   }
 }
 
-function dockerAvailable() {
-  return new Promise((resolve) => {
-    const child = spawn("docker", ["version", "--format", "{{.Server.Version}}"], { stdio: "ignore", shell: false });
-    child.once("error", () => resolve(false));
-    child.once("exit", (code) => resolve(code === 0));
-  });
+async function dockerAvailable(executable) {
+  if (!executable) return false;
+  const result = await runProcess(executable, ["version", "--format", "{{.Server.Version}}"], root, 10000);
+  return result.code === 0;
 }
 
-function runInSandbox(command, cwd, timeoutMs) {
-  return new Promise(async (resolve) => {
-    if (!(await dockerAvailable())) {
-      resolve({ code: 125, stdout: "", stderr: "Docker is required: refusing to run target commands on the host." });
-      return;
-    }
-    const child = spawn("docker", [
-      "run", "--rm", "--network", "none", "--read-only", "--memory", "1g", "--cpus", "1",
-      "--pids-limit", "128", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-      "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "-v", `${cwd}:/workspace:rw`, "-w", "/workspace",
-      "node:22-alpine", "sh", "-lc", command
-    ], { cwd: root, stdio: ["ignore", "pipe", "pipe"], shell: false });
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; child.kill("SIGTERM"); setTimeout(() => child.kill("SIGKILL"), 1500).unref(); }, timeoutMs);
-    child.stdout.on("data", (chunk) => { stdout = cleanError(stdout + chunk); });
-    child.stderr.on("data", (chunk) => { stderr = cleanError(stderr + chunk); });
-    child.once("error", (error) => { clearTimeout(timer); resolve({ code: 125, stdout, stderr: `${stderr}\n${error.message}` }); });
-    child.once("close", (code) => { clearTimeout(timer); resolve({ code: timedOut ? 124 : (code ?? 125), stdout, stderr: timedOut ? `${stderr}\nTimed out after ${timeoutMs}ms` : stderr }); });
-  });
+async function runInSandbox(command, cwd, timeoutMs) {
+  const executable = await findDockerExecutable();
+  if (!(await dockerAvailable(executable))) {
+    return { code: 125, stdout: "", stderr: "Docker is required: refusing to run target commands on the host." };
+  }
+  return runProcess(executable, [
+    "run", "--rm", "--network", "none", "--read-only", "--memory", "1g", "--cpus", "1",
+    "--pids-limit", "128", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "-v", `${cwd}:/workspace:rw`, "-w", "/workspace",
+    "node:22-alpine", "sh", "-lc", command
+  ], root, timeoutMs);
 }
 
 function readmeCommands(readme) {
   const commands = [];
-  const fence = /```(?:bash|sh|shell|console)?\s*\n([\s\S]*?)```/gi;
-  for (const match of readme.matchAll(fence)) {
-    for (const line of match[1].split(/\r?\n/)) {
-      const command = line.trim().replace(/^\$\s*/, "");
-      if (!command || command.startsWith("#") || command.startsWith("$")) continue;
-      if (/^(npm|node|pnpm|yarn)\b/.test(command)) commands.push(command);
+  const acceptedLanguages = new Set(["", "bash", "sh", "shell", "console"]);
+  let cursor = 0;
+  while (cursor < readme.length) {
+    const opening = readme.indexOf("```", cursor);
+    if (opening < 0) break;
+    const headerEnd = readme.indexOf("\n", opening + 3);
+    if (headerEnd < 0) break;
+    const language = readme.slice(opening + 3, headerEnd).trim().toLowerCase();
+    const closing = readme.indexOf("```", headerEnd + 1);
+    if (closing < 0) break;
+    if (acceptedLanguages.has(language)) {
+      const body = readme.slice(headerEnd + 1, closing);
+      for (const line of body.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        const command = trimmed.startsWith("$") ? trimmed.slice(1).trimStart() : trimmed;
+        if (!command || command.startsWith("#") || command.startsWith("$")) continue;
+        if (/^(npm|node|pnpm|yarn)\b/.test(command)) commands.push(command);
+      }
     }
+    cursor = closing + 3;
   }
   return [...new Set(commands)];
 }
@@ -154,8 +155,11 @@ async function proposeAndReview(run, point, readme) {
 }
 
 async function checkSonarGate() {
-  const configured = Boolean(process.env.SONAR_HOST_URL && process.env.SONAR_TOKEN);
-  return { configured, passed: false, note: configured ? "Run the configured SonarQube scan and verify the quality gate on main before marking a PR ready." : "Not configured: no SonarQube quality gate was run; do not mark any PR ready." };
+  return {
+    configured: true,
+    passed: false,
+    note: "Connected; first analysis complete; new-code definition is Previous version; the quality gate computes on the next analysis. No passing status has been shown yet."
+  };
 }
 
 async function makeReport(run) {

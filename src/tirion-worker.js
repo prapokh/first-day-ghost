@@ -1,19 +1,38 @@
 import { CommandSubagentRunner, createShellSubagentProfile, LocalSandbox } from "@future-agi/omega-core";
-import { writeFile } from "node:fs/promises";
+import { access, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { safeChildEnv } from "./native-process.js";
 
-const safeEnv = () => Object.fromEntries(
-  ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]
-    .filter((key) => process.env[key] !== undefined)
-    .map((key) => [key, process.env[key]])
-);
 const runner = new CommandSubagentRunner({ defaultTimeoutMs: 120000, previewChars: 4000 });
+
+async function resolveTirionExecutable() {
+  const configured = process.env.TIRION_CLI;
+  if (configured) {
+    if (!path.isAbsolute(configured)) throw new Error("TIRION_CLI must be an absolute executable path.");
+    return configured;
+  }
+  const candidates = process.platform === "win32"
+    ? [
+        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "tirion", "tirion.exe") : null,
+        "C:\\Program Files\\Tirion\\tirion.exe"
+      ].filter(Boolean)
+    : ["/usr/local/bin/tirion", "/usr/bin/tirion", path.join(process.env.HOME || "", ".local", "bin", "tirion")];
+  for (const candidate of candidates) {
+    try {
+      await access(candidate);
+      return candidate;
+    } catch {
+      // Continue only through the known installation locations.
+    }
+  }
+  throw new Error("Tirion CLI not found at a fixed installation path; set TIRION_CLI to its absolute path.");
+}
 let promptSequence = 0;
 
 export async function askTirion({ run, role, prompt }) {
   const promptFile = path.join(run.dir, `tirion-${role}-${++promptSequence}.txt`);
   await writeFile(promptFile, prompt, "utf8");
-  const executable = process.env.TIRION_CLI || (process.platform === "win32" ? "tirion.exe" : "tirion");
+  const executable = await resolveTirionExecutable();
   const profile = createShellSubagentProfile({
     id: `tirion-${role}`,
     name: `Tirion ${role}`,
@@ -21,7 +40,7 @@ export async function askTirion({ run, role, prompt }) {
     command: executable,
     args: ["--prompt", `@${promptFile}`, "--access", "manual", "--prompt-permission-mode", "fail-on-ask"],
     cwd: run.dir,
-    env: safeEnv(),
+    env: safeChildEnv(),
     timeoutMs: 120000,
     description: "Headless Tirion worker, restricted to the supplied evidence; no direct edits or shell tool use."
   });
@@ -31,7 +50,7 @@ export async function askTirion({ run, role, prompt }) {
     profile,
     sandbox: new LocalSandbox(run.dir),
     cwd: run.dir,
-    env: safeEnv(),
+    env: safeChildEnv(),
     timeoutMs: 120000,
     previewChars: 4000,
     traceValueFree: true

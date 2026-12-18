@@ -5,10 +5,42 @@ import os from "node:os";
 import path from "node:path";
 import { readmeCommands } from "../src/workflow.js";
 import { createGhostOmega, runOmegaStep } from "../src/omega-orchestrator.js";
+import { fixedPath, runProcess, safeChildEnv } from "../src/native-process.js";
 
 test("parses only cross-platform Node/npm commands and ignores shell-only commands", () => {
   const setup = `node --input-type=module -e \"import { copyFile } from 'node:fs/promises'; await copyFile('.env.example', '.env')\"`;
   assert.deepEqual(readmeCommands(`\`\`\`console\nnpm install\n${setup}\nnpm run start:dev\nnode app.js\ncp .env.example .env\ncurl bad.test\n\`\`\``), ["npm install", setup, "npm run start:dev", "node app.js"]);
+});
+
+test("fence parser handles multiple, unsupported, malformed, and long inputs", () => {
+  const source = [
+    "```bash\nnpm install\n```",
+    "```powershell\nnode ignored.js\n```",
+    "```console\nnode app.js\n```",
+    "```sh\nnpm test\n"
+  ].join("\n");
+  assert.deepEqual(readmeCommands(source), ["npm install", "node app.js"]);
+  assert.deepEqual(readmeCommands("plain text without fences"), []);
+  assert.deepEqual(readmeCommands(`\`\`\`text\n${"x".repeat(200000)}\n\`\`\``), []);
+});
+
+test("child process helper uses fixed PATH and absolute executables", async () => {
+  const originalPath = process.env.PATH;
+  try {
+    process.env.PATH = "C:\\untrusted\\bin";
+    const env = safeChildEnv();
+    assert.equal(env.PATH, fixedPath());
+    assert.equal(env.PATH.includes("untrusted"), false);
+    const result = await runProcess(process.execPath, ["--version"], process.cwd(), 10000);
+    assert.equal(result.code, 0);
+    assert.match(result.stdout, /^v22\./);
+    const refused = await runProcess("node", ["--version"], process.cwd(), 10000);
+    assert.equal(refused.code, 125);
+    assert.match(refused.stderr, /non-absolute executable path/);
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  }
 });
 
 test("Omega deterministic runner uses an empty provider registry", async () => {

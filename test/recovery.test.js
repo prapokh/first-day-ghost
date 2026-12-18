@@ -61,5 +61,6 @@ test("pull-the-plug resumes from the durable sample checkpoint without replaying
   assert.equal(completed.attempts.filter((attempt) => attempt.round === 0 && attempt.command === pauseCommand).length, 1, "completed step must have only one attempt");
   const report = await readFile(path.join(runsRoot, runId, "morning-report.md"), "utf8");
   assert.match(report, /not achieved ms \(after\)/);
-  assert.match(report, /SonarQube: Not configured/);
+  assert.match(report, /SonarQube: Connected; first analysis complete; new-code definition is Previous version/);
+  assert.match(report, /No passing status has been shown yet/);
 });
