@@ -1,0 +1,19 @@
+{
+  "name": "first-day-ghost",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Crash-resumable onboarding agents for safe first-run verification.",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node src/cli.js",
+    "test": "node --test",
+    "demo": "node src/cli.js run --target sample-target",
+    "resume": "node src/cli.js resume", "pull-the-plug": "node --test test/recovery.test.js"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "latest",
+    "@future-agi/omega-memory": "latest",
+    "@future-agi/omega-sdk": "latest"
+  }
+}

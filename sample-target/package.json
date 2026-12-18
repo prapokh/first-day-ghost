@@ -1,0 +1,6 @@
+{
+  "name": "intentionally-broken-ghost-onboarding",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": { "start:dev": "node index.js" }
+}
