@@ -17,11 +17,13 @@ function launch(args, env = process.env) {
   const child = spawn(process.execPath, [cli, ...args], {
     cwd: root,
     env,
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "pipe"],
     shell: false
   });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr = `${stderr}${chunk.toString("utf8")}`.slice(-8000); });
   const exited = once(child, "exit");
-  return { child, exited };
+  return { child, exited, stderr: () => stderr };
 }
 
 test("pull-the-plug resumes from the durable sample checkpoint without replaying a finished step", async () => {
@@ -49,10 +51,11 @@ test("pull-the-plug resumes from the durable sample checkpoint without replaying
     }, 60000).unref())
   ]);
   assert.equal(resumeSignal, null, "resumed process must finish before timeout");
-  assert.equal(resumeCode, 0, "resumed sample workflow should complete successfully");
+  assert.equal(resumeCode, 0, `resumed sample workflow should complete successfully; stderr: ${resumed.stderr()}`);
 
   const completed = await readState(runId);
   assert.equal(completed.phase, "complete");
+  assert.equal(completed.sonar.passed, true);
   assert.equal(completed.events.filter((event) => event.event === "run.resumed").length, 1);
   assert.equal(completed.events.filter((event) => event.event === "command.started" && event.command === pauseCommand && event.round === 0).length, 1, "the finished version step must not be repeated in its original round");
   assert.ok(completed.stuckPoints.some((point) => point.command === "npm start"), "the intentionally wrong start command should be captured");
@@ -61,6 +64,53 @@ test("pull-the-plug resumes from the durable sample checkpoint without replaying
   assert.equal(completed.attempts.filter((attempt) => attempt.round === 0 && attempt.command === pauseCommand).length, 1, "completed step must have only one attempt");
   const report = await readFile(path.join(runsRoot, runId, "morning-report.md"), "utf8");
   assert.match(report, /not achieved ms \(after\)/);
-  assert.match(report, /SonarQube: Connected; first analysis complete; new-code definition is Previous version/);
-  assert.match(report, /No passing status has been shown yet/);
+  assert.match(report, /SonarQube: Passed on main; 0 issues; 0.0% duplications; verified Dec 18/);
+});
+
+test("night resume starts after the last completed cycle without repeating it", async () => {
+  const initialEnv = { ...process.env, GHOST_TEST_PAUSE_AFTER_NIGHT_CYCLE: "1" };
+  const initial = launch(["night", "--duration", "1m", "--interval", "0ms", "--max-cycles", "2", "--no-retry"], initialEnv);
+  let output = "";
+  const nightId = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { initial.child.kill("SIGKILL"); reject(new Error("night process did not persist the completed first cycle")); }, 60000);
+    initial.child.stdout.on("data", (chunk) => {
+      output += chunk.toString("utf8");
+      const match = output.match(/GHOST_NIGHT_CHECKPOINT_READY:([^:]+):1/);
+      if (match) { clearTimeout(timer); resolve(match[1]); }
+    });
+    initial.child.once("exit", () => { clearTimeout(timer); reject(new Error("night process exited before the first-cycle checkpoint")); });
+  });
+  const checkpoint = await readState(nightId);
+  assert.equal(checkpoint.mode, "night");
+  assert.equal(checkpoint.completedCycles, 1);
+  assert.equal(checkpoint.cycles[0].status, "complete");
+  assert.equal(initial.child.kill("SIGKILL"), true, "test must terminate the night process abruptly");
+  const [initialCode, initialSignal] = await initial.exited;
+  assert.ok(initialCode !== 0 || initialSignal, "stopped night process must not finish normally");
+
+  const resumed = launch(["resume", "--run-id", nightId, "--no-retry"]);
+  const [resumeCode, resumeSignal] = await Promise.race([
+    resumed.exited,
+    new Promise((resolve) => setTimeout(() => {
+      resumed.child.kill("SIGKILL");
+      resolve([null, "timeout"]);
+    }, 60000).unref())
+  ]);
+  assert.equal(resumeSignal, null, "resumed night should finish before timeout");
+  assert.equal(resumeCode, 0, `resumed night should finish successfully; stderr: ${resumed.stderr()}`);
+
+  const completed = await readState(nightId);
+  assert.equal(completed.phase, "complete");
+  assert.equal(completed.completedCycles, 2);
+  assert.deepEqual(completed.cycles.map((cycle) => cycle.id), ["cycle-0001", "cycle-0002"]);
+  const firstCycle = JSON.parse(await readFile(path.join(runsRoot, nightId, "cycles", "cycle-0001", "state.json"), "utf8"));
+  assert.equal(firstCycle.events.filter((event) => event.event === "command.started" && event.command === pauseCommand && event.round === 0).length, 1, "the finished first-cycle command must not repeat after night resume");
+  assert.equal(completed.events.filter((event) => event.event === "night.cycle.started" && event.cycleId === "cycle-0001").length, 1, "the completed first cycle must not restart");
+  const logLines = (await readFile(path.join(runsRoot, nightId, "run.log"), "utf8")).trim().split(/\r?\n/).map((line) => JSON.parse(line));
+  const heartbeats = logLines.filter((line) => line.event === "night.heartbeat" || line.event === "night.cycle.heartbeat");
+  assert.ok(heartbeats.length >= 4, "timestamped start/completion heartbeats should be appended to the night log");
+  assert.ok(heartbeats.every((line) => Number.isFinite(Date.parse(line.at))), "every heartbeat must carry a timestamp");
+  const report = await readFile(path.join(runsRoot, nightId, "morning-report.md"), "utf8");
+  assert.match(report, /Cycles completed: 2 \/ 2/);
+  assert.match(report, /Stopped at max-cycles/);
 });

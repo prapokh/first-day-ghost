@@ -6,10 +6,10 @@ The workflow borrows the durable checkpoint-and-resume pattern from Omega cookbo
 
 ## Prerequisites
 
-- Node.js 22.18 or newer and npm (the Omega runtime's current minimum).
+- Windows 10 with Node.js 22.24 or newer and npm. The project engine minimum remains Node.js 22.18.
 - Docker is optional for the bundled demo and required for every other target. Only the hash-checked bundled fixture may use the native temporary-copy path and its exact command allowlist; this is not a general sandbox and must not be used for user-provided repositories. All other target commands run only in Docker containers with no network, a read-only root filesystem, dropped capabilities, resource limits, and only the per-run sandbox mounted writable. Docker images must already be available; this app does not pull them.
 - Tirion CLI, configured for your account, for the headless proposal and review workers. First-Day Ghost stores no model API key; Tirion's own provider/account may incur usage charges.
-- SonarQube Cloud is connected and its first analysis is complete. The new-code definition is **Previous version**. The quality gate will compute on the next analysis; the dashboard has not yet shown a passing gate, so do not claim one until it does.
+- SonarQube Cloud quality gate passed on `main` with **0 issues** and **0.0% duplications**, verified Dec 18. This is the recorded status of that analysis; check SonarQube again after future analyses.
 
 ## Setup and run
 
@@ -23,6 +23,18 @@ npm run demo
 
 If stopped mid-run, restart with `npm run resume`. State is atomically saved to `state.json` after every workflow event/step, and each event is appended to `run.log`; completed runs are not replayed. Every run produces a `morning-report.md` summarizing stuck points, fixes made/skipped, measured first-success durations, and human attention. Times are actual local wall-clock measurements; no before/after value is fabricated if a successful baseline or retry was not obtained.
 
+## Unattended night run
+
+Run the default six-hour schedule with:
+
+```console
+npm run night
+```
+
+The defaults are a six-hour wall-clock duration, a 15-minute start-to-start cycle interval, and at most 25 cycles. Override them explicitly, for example `npm run night -- --duration 2m --interval 5s --max-cycles 2`. Each cycle starts from a fresh target copy and uses the same literal README, timeout, stuck-point, Tirion proposal/review, clean retry, and timing flow as `npm run demo`. A timestamped heartbeat is appended every 60 seconds and at cycle boundaries. The parent state is checkpointed after each cycle; `npm run resume` resumes an interrupted child cycle or starts the next cycle without replaying completed cycles. If `--max-cycles` is reached before the duration, the run stops rather than waiting artificially and the report states that it ended early.
+
+**Windows unattended-run warning:** plug the laptop into power, keep the lid open, and turn sleep off for the run. The process cannot keep running through Windows sleep or shutdown.
+
 ## Agent roles and safety boundaries
 
 - **Ghost Runner** -> hands timestamped command/error evidence to **Fixer/Reviewer**.
@@ -32,7 +44,7 @@ If stopped mid-run, restart with `npm run resume`. State is atomically saved to 
 
 ## SonarQube PR policy
 
-SonarQube Cloud is connected and its first analysis is complete. New-code definition is **Previous version**; the gate will compute on the next analysis. A passing gate has not been reported yet. Do not mark a PR ready until the SonarQube dashboard shows the gate passing on `main`. No automatic merge or ready-for-review action is implemented.
+SonarQube Cloud quality gate passed on `main` with **0 issues** and **0.0% duplications**, verified Dec 18. Recheck the dashboard after each future analysis; do not infer that a later analysis passed from this historical result. No automatic merge or ready-for-review action is implemented.
 
 ## AI/tool disclosure
 

@@ -6,6 +6,17 @@ import path from "node:path";
 import { readmeCommands } from "../src/workflow.js";
 import { createGhostOmega, runOmegaStep } from "../src/omega-orchestrator.js";
 import { fixedPath, runProcess, safeChildEnv } from "../src/native-process.js";
+import { parseDuration, parseMaxCycles } from "../src/cli-options.js";
+
+test("parses night duration and cycle options with explicit bounds", () => {
+  assert.equal(parseDuration("6h"), 21_600_000);
+  assert.equal(parseDuration("2m"), 120_000);
+  assert.equal(parseDuration("0ms", { allowZero: true, option: "interval" }), 0);
+  assert.throws(() => parseDuration("yesterday"), /Invalid --duration/);
+  assert.throws(() => parseDuration("0s"), /must be positive/);
+  assert.throws(() => parseMaxCycles("0"), /positive integer/);
+  assert.equal(parseMaxCycles("25"), 25);
+});
 
 test("parses only cross-platform Node/npm commands and ignores shell-only commands", () => {
   const setup = `node --input-type=module -e \"import { copyFile } from 'node:fs/promises'; await copyFile('.env.example', '.env')\"`;

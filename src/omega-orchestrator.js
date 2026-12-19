@@ -26,13 +26,19 @@ export async function runOmegaStep(run, name, action) {
   const workflowName = `first-day-ghost-${slug(run.id)}-${slug(name)}-${id}`;
   const journalPath = path.join(run.dir, "omega-tool-journal.jsonl");
   const omega = createGhostOmega(journalPath, workflowName);
+  let actionError;
   const tool = {
     name: `ghost_action_${id}`,
     description: `Run deterministic First-Day Ghost step: ${name}`,
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     execute: async () => {
-      await action();
-      return { completed: true };
+      try {
+        await action();
+        return { completed: true };
+      } catch (error) {
+        actionError = error;
+        throw error;
+      }
     }
   };
   const workflow = defineWorkflow({
@@ -42,7 +48,8 @@ export async function runOmegaStep(run, name, action) {
   });
   const result = await omega.runWorkflow(workflow, {}, { sessionId: workflowName });
   if (result.status !== "succeeded") {
-    throw new Error(`Omega step ${name} ended with status ${result.status}.`);
+    const detail = actionError instanceof Error ? `: ${actionError.message}` : "";
+    throw new Error(`Omega step ${name} ended with status ${result.status}${detail}.`);
   }
   return result;
 }

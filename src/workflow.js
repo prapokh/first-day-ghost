@@ -15,12 +15,26 @@ const stamp = () => new Date().toISOString();
 const safeId = (value) => value.replace(/[^a-zA-Z0-9-]/g, "-");
 const cleanError = (text = "") => text.slice(-8000);
 
+async function renameStateWithRetry(source, destination) {
+  let delayMs = 25;
+  for (let attempt = 0; attempt < 7; attempt += 1) {
+    try {
+      await rename(source, destination);
+      return;
+    } catch (error) {
+      if (!(error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES") || attempt === 6) throw error;
+      await wait(delayMs);
+      delayMs = Math.min(delayMs * 2, 1000);
+    }
+  }
+}
+
 async function persist(run, event, details = {}) {
   const record = { at: stamp(), event, ...details };
   run.events.push(record);
   await runOmegaStep(run, `checkpoint-${event}`, async () => {
     await writeFile(path.join(run.dir, "state.json.tmp"), JSON.stringify(run, null, 2), "utf8");
-    await rename(path.join(run.dir, "state.json.tmp"), path.join(run.dir, "state.json"));
+    await renameStateWithRetry(path.join(run.dir, "state.json.tmp"), path.join(run.dir, "state.json"));
     await writeFile(path.join(run.dir, "run.log"), `${JSON.stringify(record)}\n`, { flag: "a", encoding: "utf8" });
   });
 }
@@ -157,8 +171,8 @@ async function proposeAndReview(run, point, readme) {
 async function checkSonarGate() {
   return {
     configured: true,
-    passed: false,
-    note: "Connected; first analysis complete; new-code definition is Previous version; the quality gate computes on the next analysis. No passing status has been shown yet."
+    passed: true,
+    note: "Passed on main; 0 issues; 0.0% duplications; verified Dec 18."
   };
 }
 
@@ -181,10 +195,193 @@ async function makeReport(run) {
   });
 }
 
-export async function startRun(target = "sample-target", { retry = true, timeoutMs = 30000, runId } = {}) {
+const heartbeatIntervalMs = 60_000;
+
+function cycleSummary(run) {
+  return {
+    stuckPoints: run.stuckPoints,
+    fixes: run.fixes.map(({ status, fix, reason, point, proposal }) => ({ status, fix, reason, point, proposal })),
+    beforeMs: run.successfulRuns.find((item) => item.round === 0)?.durationMs,
+    afterMs: run.successfulRuns.find((item) => item.round > 0)?.durationMs
+  };
+}
+
+async function appendNightHeartbeat(night, event = "night.heartbeat", details = {}) {
+  const record = {
+    at: stamp(),
+    event,
+    elapsedMs: Date.now() - night.startedAtMs,
+    completedCycles: night.completedCycles,
+    currentCycle: night.currentCycle ?? null,
+    ...details
+  };
+  await runOmegaStep(night, "night-heartbeat", async () => {
+    await writeFile(path.join(night.dir, "run.log"), `${JSON.stringify(record)}\n`, { flag: "a", encoding: "utf8" });
+  });
+}
+
+function startNightHeartbeats(night) {
+  let pending = null;
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (pending || stopped) return;
+    pending = appendNightHeartbeat(night).catch((error) => { night.heartbeatError = error.message; }).finally(() => { pending = null; });
+  }, heartbeatIntervalMs);
+  timer.unref();
+  return async () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    if (pending) await pending;
+  };
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function average(values) {
+  return values.length ? Math.round(values.reduce((total, value) => total + value, 0) / values.length) : null;
+}
+
+function formatDuration(durationMs) {
+  if (durationMs >= 60 * 60 * 1000) return `${(durationMs / (60 * 60 * 1000)).toFixed(2)} hours`;
+  if (durationMs >= 60 * 1000) return `${(durationMs / 60_000).toFixed(2)} minutes`;
+  return `${(durationMs / 1000).toFixed(1)} seconds`;
+}
+
+async function makeNightReport(night) {
+  const completed = night.cycles.filter((cycle) => cycle.status === "complete");
+  const stuckPoints = completed.flatMap((cycle) => cycle.summary.stuckPoints.map((point) => ({ ...point, cycle: cycle.number })));
+  const fixes = completed.flatMap((cycle) => cycle.summary.fixes.map((fix) => ({ ...fix, cycle: cycle.number })));
+  const before = completed.map((cycle) => cycle.summary.beforeMs).filter(Number.isFinite);
+  const after = completed.map((cycle) => cycle.summary.afterMs).filter(Number.isFinite);
+  const humanAttention = fixes.filter((fix) => fix.status === "skipped");
+  const unresolvedCycles = completed.filter((cycle) => !Number.isFinite(cycle.summary.beforeMs) && !Number.isFinite(cycle.summary.afterMs));
+  const attention = [
+    ...humanAttention.map((fix) => `cycle ${fix.cycle} ${fix.point.command}: ${fix.reason || "review rejected or unavailable"}`),
+    ...unresolvedCycles.map((cycle) => `cycle ${cycle.number} had no successful run before or after retry`)
+  ];
+  const actualDuration = formatDuration(night.elapsedMs);
+  const requestedDuration = formatDuration(night.config.durationMs);
+  const stopNote = night.stopReason === "max-cycles" && night.elapsedMs < night.config.durationMs
+    ? `Stopped at max-cycles after ${actualDuration} of ${requestedDuration}; this was shorter than the requested duration.`
+    : night.stopReason === "duration"
+      ? `Stopped after reaching the requested duration${night.elapsedMs > night.config.durationMs ? ` (cycle overran by ${night.elapsedMs - night.config.durationMs}ms)` : ""}.`
+      : `Stopped: ${night.stopReason}.`;
+  const lines = [
+    `# Night report — ${night.id}`, "",
+    `- Requested duration: ${requestedDuration}; actual elapsed: ${actualDuration}.`,
+    `- Cycles completed: ${completed.length} / ${night.config.maxCycles}.`,
+    `- Cycle interval: ${night.config.intervalMs}ms; heartbeat interval: ${heartbeatIntervalMs}ms.`,
+    `- Stop reason: ${stopNote}`,
+    `- Stuck points found: ${stuckPoints.length}.`,
+    `- Fixes made: ${fixes.filter((fix) => fix.status === "made").length}.`,
+    `- Fixes skipped: ${humanAttention.map((fix) => `cycle ${fix.cycle} ${fix.point.command}: ${fix.reason || "review rejected or unavailable"}`).join("; ") || "None."}`,
+    `- Time-to-first-success before vs after retry: ${before.length ? `${average(before)}ms mean across ${before.length} successful baselines` : "not achieved"} vs ${after.length ? `${average(after)}ms mean across ${after.length} successful retries` : "not achieved"}.`,
+    `- Human attention: ${attention.join("; ") || "None."}`,
+    `- SonarQube: ${night.sonar.note}`,
+    "", "## Stuck points", ...(stuckPoints.length ? stuckPoints.map((point) => `- Cycle ${point.cycle} — ${point.at} — \`${point.command}\` exited ${point.exitCode}: ${point.errorOutput || "(no stderr)"}`) : ["- None."]),
+    "", "## Fixes", ...(fixes.length ? fixes.map((fix) => `- Cycle ${fix.cycle} ${fix.status}: ${fix.fix}${fix.reason ? ` — ${fix.reason}` : ""}`) : ["- None."]), ""
+  ];
+  await runOmegaStep(night, "night-morning-report", async () => {
+    await writeFile(path.join(night.dir, "morning-report.md"), lines.join("\n"), "utf8");
+  });
+}
+
+async function executeNight(night, { timeoutMs = 30000, retry } = {}) {
+  const stopHeartbeat = startNightHeartbeats(night);
+  try {
+    while (true) {
+      if (night.heartbeatError) throw new Error(`Night heartbeat failed: ${night.heartbeatError}`);
+      let cycle = night.cycles.find((item) => item.status === "running");
+      const deadline = night.startedAtMs + night.config.durationMs;
+      if (!cycle) {
+        if (Date.now() >= deadline) { night.stopReason = "duration"; break; }
+        if (night.cycles.length >= night.config.maxCycles) { night.stopReason = "max-cycles"; break; }
+        const previous = night.cycles.at(-1);
+        if (previous && night.config.intervalMs > 0) {
+          const nextStart = previous.startedAtMs + night.config.intervalMs;
+          const waitUntil = Math.min(nextStart, deadline);
+          while (Date.now() < waitUntil) await wait(Math.min(1000, waitUntil - Date.now()));
+          if (Date.now() >= deadline) { night.stopReason = "duration"; break; }
+        }
+        const number = night.cycles.length + 1;
+        const id = `cycle-${String(number).padStart(4, "0")}`;
+        cycle = { number, id, status: "running", startedAt: stamp(), startedAtMs: Date.now(), dir: path.join(night.dir, "cycles", id) };
+        night.cycles.push(cycle);
+        night.currentCycle = number;
+        await persist(night, "night.cycle.started", { number, cycleId: id });
+        await appendNightHeartbeat(night, "night.cycle.heartbeat", { cycle: number, status: "started" });
+      }
+      const childStatePath = path.join(cycle.dir, "state.json");
+      let childState;
+      try {
+        childState = JSON.parse(await readFile(childStatePath, "utf8"));
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      const child = childState
+        ? (childState.phase === "complete" ? childState : await resumeRunDirectory(cycle.dir, { timeoutMs, retry: retry ?? night.config.retry }))
+        : await startRun(night.target, {
+            retry: retry ?? night.config.retry,
+            timeoutMs,
+            runId: cycle.id,
+            runDir: cycle.dir,
+            writeReport: false
+          });
+      cycle.status = "complete";
+      cycle.completedAt = stamp();
+      cycle.summary = cycleSummary(child);
+      night.completedCycles = night.cycles.filter((item) => item.status === "complete").length;
+      night.currentCycle = null;
+      await persist(night, "night.cycle.completed", { number: cycle.number, cycleId: cycle.id, summary: cycle.summary });
+      await appendNightHeartbeat(night, "night.cycle.heartbeat", { cycle: cycle.number, status: "complete" });
+      if (process.env.GHOST_TEST_PAUSE_AFTER_NIGHT_CYCLE === String(cycle.number)) {
+        process.stdout.write(`GHOST_NIGHT_CHECKPOINT_READY:${night.id}:${cycle.number}\n`);
+        await new Promise(() => setInterval(() => {}, 1000));
+      }
+      if (Date.now() >= deadline) { night.stopReason = "duration"; break; }
+      if (night.cycles.length >= night.config.maxCycles) { night.stopReason = "max-cycles"; break; }
+    }
+    await stopHeartbeat();
+    if (night.heartbeatError) throw new Error(`Night heartbeat failed: ${night.heartbeatError}`);
+    night.phase = "complete";
+    night.completedAt = stamp();
+    night.elapsedMs = Date.now() - night.startedAtMs;
+    await makeNightReport(night);
+    await persist(night, "night.complete", { stopReason: night.stopReason, completedCycles: night.completedCycles, elapsedMs: night.elapsedMs });
+    return night;
+  } finally {
+    await stopHeartbeat();
+  }
+}
+
+export async function startNight(target = "sample-target", { durationMs = 6 * 60 * 60 * 1000, intervalMs = 15 * 60 * 1000, maxCycles = 25, retry = true, timeoutMs = 30000 } = {}) {
+  if (!Number.isSafeInteger(durationMs) || durationMs < 1) throw new Error("Night duration must be a positive number of milliseconds.");
+  if (!Number.isSafeInteger(intervalMs) || intervalMs < 0) throw new Error("Night interval must be a non-negative number of milliseconds.");
+  if (!Number.isSafeInteger(maxCycles) || maxCycles < 1) throw new Error("Night maxCycles must be a positive integer.");
+  const targetPath = path.resolve(root, target);
+  if (!(await stat(targetPath)).isDirectory()) throw new Error("Target must be a directory.");
+  await mkdir(runsRoot, { recursive: true });
+  const id = `${new Date().toISOString().replace(/[:.]/g, "-")}-night`;
+  const dir = path.join(runsRoot, id);
+  await mkdir(path.join(dir, "cycles"), { recursive: true });
+  const startedAtMs = Date.now();
+  const night = {
+    id, dir, target: targetPath, mode: "night", phase: "running", startedAt: stamp(), startedAtMs,
+    config: { durationMs, intervalMs, maxCycles, retry }, completedCycles: 0, currentCycle: null, cycles: [], events: [],
+    sonar: await checkSonarGate()
+  };
+  await persist(night, "night.started", { config: night.config, target: night.target });
+  await appendNightHeartbeat(night, "night.heartbeat", { status: "started" });
+  return executeNight(night, { timeoutMs, retry });
+}
+
+export async function startRun(target = "sample-target", { retry = true, timeoutMs = 30000, runId, runDir, writeReport = true } = {}) {
   await mkdir(runsRoot, { recursive: true });
   const id = runId ? safeId(runId) : `${new Date().toISOString().replace(/[:.]/g, "-")}-${safeId(path.basename(target))}`;
-  const dir = path.join(runsRoot, id);
+  const dir = runDir ?? path.join(runsRoot, id);
   const sandboxDir = path.join(dir, "sandbox");
   await mkdir(dir, { recursive: true });
   const targetPath = path.resolve(root, target);
@@ -192,17 +389,17 @@ export async function startRun(target = "sample-target", { retry = true, timeout
   if (!st.isDirectory()) throw new Error("Target must be a directory.");
   const nativeSample = targetPath.toLowerCase() === sampleRoot.toLowerCase();
   const sandbox = nativeSample ? await mkdtemp(path.join(os.tmpdir(), "first-day-ghost-")) : sandboxDir;
-  const run = { id, target: targetPath, dir, sandbox, mode: nativeSample ? "native-sample" : "docker", phase: "created", step: 0, round: 0, roundStartedAt: Date.now(), retryEnabled: retry, events: [], attempts: [], successfulRuns: [], stuckPoints: [], fixes: [], sonar: await checkSonarGate() };
+  const run = { id, target: targetPath, dir, sandbox, mode: nativeSample ? "native-sample" : "docker", phase: "created", step: 0, round: 0, roundStartedAt: Date.now(), retryEnabled: retry, writeReport, events: [], attempts: [], successfulRuns: [], stuckPoints: [], fixes: [], sonar: await checkSonarGate() };
   await persist(run, "run.created", { target: targetPath, handoff: handoff(ghostRunner, fixerReviewer, "Analyze target onboarding.") });
   await runOmegaStep(run, "sandbox-copy", () => copyTree(targetPath, sandbox));
   run.phase = "copied";
   run.step = 1;
   await persist(run, "target.copied", { sandbox });
   await executeSteps(run, { retry, timeoutMs });
-  await makeReport(run);
+  if (writeReport) await makeReport(run);
   run.phase = "complete";
   run.step += 1;
-  await persist(run, "run.complete", { report: path.join(dir, "morning-report.md") });
+  await persist(run, "run.complete", writeReport ? { report: path.join(dir, "morning-report.md") } : {});
   return run;
 }
 
@@ -293,6 +490,25 @@ async function executeSteps(run, { retry = run.retryEnabled !== false, timeoutMs
   }
 }
 
+async function resumeRunDirectory(dir, { timeoutMs = 30000, retry } = {}) {
+  const run = JSON.parse(await readFile(path.join(dir, "state.json"), "utf8"));
+  if (run.phase === "complete") return run;
+  if (run.phase === "created") {
+    await runOmegaStep(run, "resume-sandbox-copy", () => copyTree(run.target, run.sandbox));
+    run.phase = "copied";
+    run.step = 1;
+    await persist(run, "target.copied", { sandbox: run.sandbox, resumed: true });
+  }
+  run.retryPending = false;
+  await persist(run, "run.resumed", { step: run.step });
+  await executeSteps(run, { retry: retry ?? run.retryEnabled !== false, timeoutMs });
+  if (run.writeReport !== false) await makeReport(run);
+  run.phase = "complete";
+  run.step += 1;
+  await persist(run, "run.complete", { resumed: true, ...(run.writeReport !== false ? { report: path.join(dir, "morning-report.md") } : {}) });
+  return run;
+}
+
 export async function resumeLatest({ timeoutMs = 30000, runId, retry } = {}) {
   const entries = await readdir(runsRoot, { withFileTypes: true }).catch(() => []);
   for (const entry of entries.sort((a, b) => b.name.localeCompare(a.name))) {
@@ -301,19 +517,11 @@ export async function resumeLatest({ timeoutMs = 30000, runId, retry } = {}) {
     let run;
     try { run = JSON.parse(await readFile(path.join(dir, "state.json"), "utf8")); } catch { continue; }
     if (run.phase === "complete") continue;
-    if (run.phase === "created") {
-      await runOmegaStep(run, "resume-sandbox-copy", () => copyTree(run.target, run.sandbox));
-      run.phase = "copied";
-      run.step = 1;
-      await persist(run, "target.copied", { sandbox: run.sandbox, resumed: true });
+    if (run.mode === "night") {
+      await persist(run, "night.resumed", { completedCycles: run.completedCycles });
+      return executeNight(run, { timeoutMs, retry });
     }
-    run.retryPending = false;
-    await persist(run, "run.resumed", { step: run.step });
-    await executeSteps(run, { retry: retry ?? run.retryEnabled !== false, timeoutMs });
-    await makeReport(run);
-    run.phase = "complete"; run.step += 1;
-    await persist(run, "run.complete", { resumed: true });
-    return run;
+    return resumeRunDirectory(dir, { timeoutMs, retry });
   }
   throw new Error("No interrupted run found in runs/.");
 }

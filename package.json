@@ -9,6 +9,7 @@
     "start": "node src/cli.js",
     "test": "node --test",
     "demo": "node src/cli.js run --target sample-target",
+    "night": "node src/cli.js night",
     "resume": "node src/cli.js resume", "pull-the-plug": "node --test test/recovery.test.js"
   },
   "dependencies": {
