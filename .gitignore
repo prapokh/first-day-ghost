@@ -1,3 +1,7 @@
 node_modules/
-runs/
+runs/*
+!runs/night-/
+runs/night-/*
+!runs/night-/run.log
+!runs/night-/morning-report.md
 .env
