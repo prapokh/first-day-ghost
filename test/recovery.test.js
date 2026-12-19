@@ -67,6 +67,38 @@ test("pull-the-plug resumes from the durable sample checkpoint without replaying
   assert.match(report, /SonarQube: Passed on main; 0 issues; 0.0% duplications; verified Dec 18/);
 });
 
+test("failed night cycle is recorded and the night continues to a morning report", async () => {
+  const env = { ...process.env, GHOST_TEST_FAIL_NIGHT_CYCLE: "1", GHOST_TEST_FAIL_HEARTBEAT_ONCE: "1" };
+  const run = launch(["night", "--duration", "5m", "--interval", "0ms", "--max-cycles", "2", "--no-retry"], env);
+  let output = "";
+  run.child.stdout.on("data", (chunk) => { output += chunk.toString("utf8"); });
+  const [exitCode, signal] = await Promise.race([
+    run.exited,
+    new Promise((resolve) => setTimeout(() => {
+      run.child.kill("SIGKILL");
+      resolve([null, "timeout"]);
+    }, 240000).unref())
+  ]);
+  assert.equal(signal, null, "night should finish within the test timeout");
+  assert.equal(exitCode, 0, `night should complete after a failed cycle; stderr: ${run.stderr()}`);
+  const match = output.match(/Night run ([^:]+): complete;/);
+  assert.ok(match, `night completion output should identify the run; got: ${output}`);
+  const completed = await readState(match[1]);
+  assert.equal(completed.phase, "complete");
+  assert.equal(completed.completedCycles, 1);
+  assert.deepEqual(completed.cycles.map((cycle) => cycle.status), ["failed", "complete"]);
+  assert.match(completed.cycles[0].error, /Injected test failure for cycle 1/);
+  assert.ok(completed.events.some((event) => event.event === "night.cycle.failed" && /Injected test failure/.test(event.error)));
+  assert.equal(completed.heartbeatErrors.length, 1, "a heartbeat error must be recorded without aborting the night");
+  assert.match(completed.heartbeatErrors[0].error, /Injected test heartbeat write failure/);
+  const logLines = (await readFile(path.join(runsRoot, match[1], "run.log"), "utf8")).trim().split(/\r?\n/).map((line) => JSON.parse(line));
+  assert.ok(logLines.some((line) => line.event === "night.cycle.failed" && /Injected test failure/.test(line.error)));
+  const report = await readFile(path.join(runsRoot, match[1], "morning-report.md"), "utf8");
+  assert.match(report, /Human attention: .*cycle 1 failed: Error: Injected test failure/);
+  assert.match(report, /heartbeat write failed: Error: Injected test heartbeat write failure/);
+  assert.match(report, /Cycles completed: 1 \/ 2/);
+});
+
 test("night resume starts after the last completed cycle without repeating it", async () => {
   const initialEnv = { ...process.env, GHOST_TEST_PAUSE_AFTER_NIGHT_CYCLE: "1" };
   const initial = launch(["night", "--duration", "1m", "--interval", "0ms", "--max-cycles", "2", "--no-retry"], initialEnv);

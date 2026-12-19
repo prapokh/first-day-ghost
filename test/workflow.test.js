@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { readmeCommands } from "../src/workflow.js";
@@ -51,6 +51,36 @@ test("child process helper uses fixed PATH and absolute executables", async () =
   } finally {
     if (originalPath === undefined) delete process.env.PATH;
     else process.env.PATH = originalPath;
+  }
+});
+
+test("Omega steps sharing a journal serialize and retry transient failures with new workflow ids", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "fdg-omega-retry-test-"));
+  const run = { id: "serialized-retry-test", dir, omegaFailures: [] };
+  try {
+    let active = 0;
+    let maxActive = 0;
+    let attempts = 0;
+    const step = (name) => runOmegaStep(run, name, async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (name === "transient" && attempts++ < 2) {
+        active -= 1;
+        throw new Error(`temporary failure ${attempts}`);
+      }
+      active -= 1;
+    });
+    await Promise.all([step("transient"), step("parallel")]);
+    assert.equal(attempts, 3, "the transient action must be retried until it succeeds");
+    assert.equal(maxActive, 1, "steps writing the same Omega journal must not overlap");
+    assert.equal(run.omegaFailures.length, 2);
+    assert.notEqual(run.omegaFailures[0].workflowId, run.omegaFailures[1].workflowId, "each retry must use a fresh workflow id");
+    assert.match(run.omegaFailures[0].error, /temporary failure/);
+    const journal = (await readFile(path.join(dir, "omega-tool-journal.jsonl"), "utf8")).trim().split(/\r?\n/);
+    assert.ok(journal.length > 0, "Omega journal should contain records from the serialized steps");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

@@ -1,5 +1,7 @@
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
+import { errorDetail } from "./error-detail.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ghostRunner, fixerReviewer, handoff } from "./agents.js";
@@ -14,6 +16,22 @@ const sampleRoot = path.join(root, "sample-target");
 const stamp = () => new Date().toISOString();
 const safeId = (value) => value.replace(/[^a-zA-Z0-9-]/g, "-");
 const cleanError = (text = "") => text.slice(-8000);
+const runWriteTails = new WeakMap();
+
+async function withRunWriteLock(run, action) {
+  const previous = runWriteTails.get(run) ?? Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate);
+  runWriteTails.set(run, tail);
+  await previous;
+  try {
+    return await action();
+  } finally {
+    release();
+    if (runWriteTails.get(run) === tail) runWriteTails.delete(run);
+  }
+}
 
 async function renameStateWithRetry(source, destination) {
   let delayMs = 25;
@@ -29,13 +47,47 @@ async function renameStateWithRetry(source, destination) {
   }
 }
 
-async function persist(run, event, details = {}) {
-  const record = { at: stamp(), event, ...details };
-  run.events.push(record);
-  await runOmegaStep(run, `checkpoint-${event}`, async () => {
-    await writeFile(path.join(run.dir, "state.json.tmp"), JSON.stringify(run, null, 2), "utf8");
-    await renameStateWithRetry(path.join(run.dir, "state.json.tmp"), path.join(run.dir, "state.json"));
-    await writeFile(path.join(run.dir, "run.log"), `${JSON.stringify(record)}\n`, { flag: "a", encoding: "utf8" });
+async function writeRunFiles(run, records) {
+  run.omegaFailures ??= [];
+  const failuresLogged = run.omegaFailuresLogged ?? 0;
+  const pendingFailures = run.omegaFailures.slice(failuresLogged).map((failure) => ({
+    at: failure.at,
+    event: "omega.step.retry",
+    step: failure.step,
+    attempt: failure.attempt,
+    workflowId: failure.workflowId,
+    error: failure.error
+  }));
+  const nextFailuresLogged = failuresLogged + pendingFailures.length;
+  const logRecords = [...pendingFailures, ...records];
+  if (logRecords.length) {
+    await writeFile(path.join(run.dir, "run.log"), `${logRecords.map((record) => JSON.stringify(record)).join("\n")}\n`, { flag: "a", encoding: "utf8" });
+  }
+  const temporaryPath = path.join(run.dir, `state.json.${process.pid}.${randomUUID()}.tmp`);
+  let replaced = false;
+  try {
+    await writeFile(temporaryPath, JSON.stringify({ ...run, omegaFailuresLogged: nextFailuresLogged }, null, 2), "utf8");
+    await renameStateWithRetry(temporaryPath, path.join(run.dir, "state.json"));
+    replaced = true;
+    run.omegaFailuresLogged = nextFailuresLogged;
+  } finally {
+    if (!replaced) await unlink(temporaryPath).catch(() => {});
+  }
+}
+
+async function persist(run, event, details = {}, { fallback = false } = {}) {
+  return withRunWriteLock(run, async () => {
+    const record = { at: stamp(), event, ...details };
+    run.events.push(record);
+    try {
+      await runOmegaStep(run, `checkpoint-${event}`, () => writeRunFiles(run, [record]));
+    } catch (error) {
+      if (!fallback) throw error;
+      record.checkpointError = errorDetail(error);
+      const fallbackRecord = { at: stamp(), event: "checkpoint.fallback", originalEvent: event, error: record.checkpointError };
+      run.events.push(fallbackRecord);
+      await writeRunFiles(run, [fallbackRecord]);
+    }
   });
 }
 
@@ -207,16 +259,32 @@ function cycleSummary(run) {
 }
 
 async function appendNightHeartbeat(night, event = "night.heartbeat", details = {}) {
-  const record = {
-    at: stamp(),
-    event,
-    elapsedMs: Date.now() - night.startedAtMs,
-    completedCycles: night.completedCycles,
-    currentCycle: night.currentCycle ?? null,
-    ...details
-  };
-  await runOmegaStep(night, "night-heartbeat", async () => {
-    await writeFile(path.join(night.dir, "run.log"), `${JSON.stringify(record)}\n`, { flag: "a", encoding: "utf8" });
+  return withRunWriteLock(night, async () => {
+    const record = {
+      at: stamp(),
+      event,
+      elapsedMs: Date.now() - night.startedAtMs,
+      completedCycles: night.completedCycles,
+      currentCycle: night.currentCycle ?? null,
+      ...details
+    };
+    try {
+      if (process.env.GHOST_TEST_FAIL_HEARTBEAT_ONCE === "1" && !night.testHeartbeatFailureInjected) {
+        night.testHeartbeatFailureInjected = true;
+        throw new Error("Injected test heartbeat write failure.");
+      }
+      await runOmegaStep(night, "night-heartbeat", () => writeRunFiles(night, [record]));
+    } catch (error) {
+      night.heartbeatErrors ??= [];
+      const failure = { at: stamp(), event: "night.heartbeat.failed", attemptedEvent: event, error: errorDetail(error) };
+      night.heartbeatErrors.push(failure);
+      try {
+        await writeRunFiles(night, [failure]);
+      } catch (fallbackError) {
+        night.persistenceErrors ??= [];
+        night.persistenceErrors.push({ at: stamp(), source: "heartbeat-fallback", error: errorDetail(fallbackError) });
+      }
+    }
   });
 }
 
@@ -225,7 +293,7 @@ function startNightHeartbeats(night) {
   let stopped = false;
   const timer = setInterval(() => {
     if (pending || stopped) return;
-    pending = appendNightHeartbeat(night).catch((error) => { night.heartbeatError = error.message; }).finally(() => { pending = null; });
+    pending = appendNightHeartbeat(night).finally(() => { pending = null; });
   }, heartbeatIntervalMs);
   timer.unref();
   return async () => {
@@ -257,10 +325,14 @@ async function makeNightReport(night) {
   const before = completed.map((cycle) => cycle.summary.beforeMs).filter(Number.isFinite);
   const after = completed.map((cycle) => cycle.summary.afterMs).filter(Number.isFinite);
   const humanAttention = fixes.filter((fix) => fix.status === "skipped");
+  const failedCycles = night.cycles.filter((cycle) => cycle.status === "failed");
   const unresolvedCycles = completed.filter((cycle) => !Number.isFinite(cycle.summary.beforeMs) && !Number.isFinite(cycle.summary.afterMs));
+  const heartbeatErrors = night.heartbeatErrors ?? [];
   const attention = [
     ...humanAttention.map((fix) => `cycle ${fix.cycle} ${fix.point.command}: ${fix.reason || "review rejected or unavailable"}`),
-    ...unresolvedCycles.map((cycle) => `cycle ${cycle.number} had no successful run before or after retry`)
+    ...unresolvedCycles.map((cycle) => `cycle ${cycle.number} had no successful run before or after retry`),
+    ...failedCycles.map((cycle) => `cycle ${cycle.number} failed: ${cycle.error}`),
+    ...heartbeatErrors.map((failure) => `heartbeat write failed: ${failure.error}`)
   ];
   const actualDuration = formatDuration(night.elapsedMs);
   const requestedDuration = formatDuration(night.config.durationMs);
@@ -290,12 +362,15 @@ async function makeNightReport(night) {
 }
 
 async function executeNight(night, { timeoutMs = 30000, retry } = {}) {
+  night.omegaFailures ??= [];
+  night.heartbeatErrors ??= [];
+  night.persistenceErrors ??= [];
   const stopHeartbeat = startNightHeartbeats(night);
   try {
     while (true) {
-      if (night.heartbeatError) throw new Error(`Night heartbeat failed: ${night.heartbeatError}`);
       let cycle = night.cycles.find((item) => item.status === "running");
       const deadline = night.startedAtMs + night.config.durationMs;
+      let isNewCycle = false;
       if (!cycle) {
         if (Date.now() >= deadline) { night.stopReason = "duration"; break; }
         if (night.cycles.length >= night.config.maxCycles) { night.stopReason = "max-cycles"; break; }
@@ -311,33 +386,56 @@ async function executeNight(night, { timeoutMs = 30000, retry } = {}) {
         cycle = { number, id, status: "running", startedAt: stamp(), startedAtMs: Date.now(), dir: path.join(night.dir, "cycles", id) };
         night.cycles.push(cycle);
         night.currentCycle = number;
-        await persist(night, "night.cycle.started", { number, cycleId: id });
-        await appendNightHeartbeat(night, "night.cycle.heartbeat", { cycle: number, status: "started" });
+        isNewCycle = true;
       }
-      const childStatePath = path.join(cycle.dir, "state.json");
-      let childState;
       try {
-        childState = JSON.parse(await readFile(childStatePath, "utf8"));
+        if (isNewCycle) {
+          await persist(night, "night.cycle.started", { number: cycle.number, cycleId: cycle.id });
+          await appendNightHeartbeat(night, "night.cycle.heartbeat", { cycle: cycle.number, status: "started" });
+        }
+        if (process.env.GHOST_TEST_FAIL_NIGHT_CYCLE === String(cycle.number) && !cycle.testFailureInjected) {
+          cycle.testFailureInjected = true;
+          throw new Error(`Injected test failure for cycle ${cycle.number}.`);
+        }
+        const childStatePath = path.join(cycle.dir, "state.json");
+        let childState;
+        try {
+          childState = JSON.parse(await readFile(childStatePath, "utf8"));
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+        const child = childState
+          ? (childState.phase === "complete" ? childState : await resumeRunDirectory(cycle.dir, { timeoutMs, retry: retry ?? night.config.retry }))
+          : await startRun(night.target, {
+              retry: retry ?? night.config.retry,
+              timeoutMs,
+              runId: cycle.id,
+              runDir: cycle.dir,
+              writeReport: false
+            });
+        cycle.completedAt = stamp();
+        cycle.summary = cycleSummary(child);
+        cycle.status = "complete";
+        night.completedCycles = night.cycles.filter((item) => item.status === "complete").length;
+        night.currentCycle = null;
+        await persist(night, "night.cycle.completed", { number: cycle.number, cycleId: cycle.id, summary: cycle.summary });
+        await appendNightHeartbeat(night, "night.cycle.heartbeat", { cycle: cycle.number, status: "complete" });
       } catch (error) {
-        if (error.code !== "ENOENT") throw error;
+        cycle.status = "failed";
+        cycle.failedAt = stamp();
+        cycle.error = errorDetail(error);
+        night.currentCycle = null;
+        night.completedCycles = night.cycles.filter((item) => item.status === "complete").length;
+        try {
+          await persist(night, "night.cycle.failed", { number: cycle.number, cycleId: cycle.id, error: cycle.error }, { fallback: true });
+        } catch (persistError) {
+          const failure = { at: stamp(), event: "night.cycle.failed", cycleId: cycle.id, number: cycle.number, error: cycle.error, persistenceError: errorDetail(persistError) };
+          night.persistenceErrors.push(failure);
+          try { await withRunWriteLock(night, () => writeRunFiles(night, [failure])); } catch {}
+        }
+        await appendNightHeartbeat(night, "night.cycle.heartbeat", { cycle: cycle.number, status: "failed", error: cycle.error });
       }
-      const child = childState
-        ? (childState.phase === "complete" ? childState : await resumeRunDirectory(cycle.dir, { timeoutMs, retry: retry ?? night.config.retry }))
-        : await startRun(night.target, {
-            retry: retry ?? night.config.retry,
-            timeoutMs,
-            runId: cycle.id,
-            runDir: cycle.dir,
-            writeReport: false
-          });
-      cycle.status = "complete";
-      cycle.completedAt = stamp();
-      cycle.summary = cycleSummary(child);
-      night.completedCycles = night.cycles.filter((item) => item.status === "complete").length;
-      night.currentCycle = null;
-      await persist(night, "night.cycle.completed", { number: cycle.number, cycleId: cycle.id, summary: cycle.summary });
-      await appendNightHeartbeat(night, "night.cycle.heartbeat", { cycle: cycle.number, status: "complete" });
-      if (process.env.GHOST_TEST_PAUSE_AFTER_NIGHT_CYCLE === String(cycle.number)) {
+      if (cycle.status === "complete" && process.env.GHOST_TEST_PAUSE_AFTER_NIGHT_CYCLE === String(cycle.number)) {
         process.stdout.write(`GHOST_NIGHT_CHECKPOINT_READY:${night.id}:${cycle.number}\n`);
         await new Promise(() => setInterval(() => {}, 1000));
       }
@@ -345,7 +443,6 @@ async function executeNight(night, { timeoutMs = 30000, retry } = {}) {
       if (night.cycles.length >= night.config.maxCycles) { night.stopReason = "max-cycles"; break; }
     }
     await stopHeartbeat();
-    if (night.heartbeatError) throw new Error(`Night heartbeat failed: ${night.heartbeatError}`);
     night.phase = "complete";
     night.completedAt = stamp();
     night.elapsedMs = Date.now() - night.startedAtMs;
@@ -371,6 +468,7 @@ export async function startNight(target = "sample-target", { durationMs = 6 * 60
   const night = {
     id, dir, target: targetPath, mode: "night", phase: "running", startedAt: stamp(), startedAtMs,
     config: { durationMs, intervalMs, maxCycles, retry }, completedCycles: 0, currentCycle: null, cycles: [], events: [],
+    omegaFailures: [], omegaFailuresLogged: 0, heartbeatErrors: [], persistenceErrors: [],
     sonar: await checkSonarGate()
   };
   await persist(night, "night.started", { config: night.config, target: night.target });
